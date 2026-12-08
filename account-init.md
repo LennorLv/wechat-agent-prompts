@@ -8,6 +8,10 @@
 
 ## 0. 给智能体的执行摘要
 
+**从 DSH 插件打开复查会话时**，只使用插件的连接验证工具，并以本次会话给出的待处理账号清单为准。已完整验证的账号直接跳过，部分可用的账号只报告未通过项。缺少凭据时报告缺少项；检查工具报错时报告检查失败。清单为空即可结束。旧版插件未提供清单时，只复查已明确指定的账号，目标不明时请用户确认。
+
+下文的独立脚本流程不作为插件复查会话的操作步骤。
+
 你的任务：**在本机正确位置生成正确的 `keys.json`**，让依赖它的插件能正常读取微信 / 企业微信数据库。
 
 **先判断要处理的是哪个客户端，再只走对应的一条路。两条路用的脚本、加密体系、密钥形态都不同，绝对不能混用：**
@@ -86,7 +90,7 @@
 4. **密钥同样只在内存。** 从 `WXWork.exe` 进程内存只读扫描提取，客户端必须正在运行。脚本有两种策略：先搜 `x'<hex>'` 模式，找不到再扫 cipher 结构体；找到候选后用第一页解密验证。
 5. **进程名是 `WXWork.exe`。** 可能有多个进程，脚本按内存占用排序逐个扫描。
 6. **数据目录在 `文档\WXWork\<账号ID>\Data`。** 同样可能被重定向，脚本会解析文档真实路径并扫描各盘符。
-7. **可能登录过多个企微账号，且每个账号密钥独立。** 脚本按 `message.db` 的修改时间选最近使用的账号，并用该账号的数据库首页校验密钥——这一步同时保证"选对账号"。
+7. **可能登录过多个企微账号，且每个账号密钥独立。** 验证通过只说明凭据与该数据库匹配。数据库修改时间不能证明该账号是用户要连接的账号。
 8. **密钥文件形态与个微一致**（同为 `db_root` + `keys` 结构），但 `enc_key` 是 32 位 hex（16 字节），且所有库的值相同。
 
 ---
@@ -116,7 +120,7 @@
 - `<账号ID>`：
   - 个微是 `xwechat_files` 下的子目录名，形如 `wxid_xxxxxx` 或一串字母数字（例如 `lennor_ac3d`）。
   - 企微是 `WXWork` 下的数字账号目录（例如 `1688857990852205`）。
-- 若曾登录过多个账号，脚本按数据文件修改时间选**最近使用的那个**，并在输出中提示。个微可用 `--account <账号ID>` 显式指定。
+- 自动发现只接受唯一的账号目录。发现多个候选时停止，等待用户确认目标账号。自动发现已有凭据文件时也遵循唯一候选规则。
 - 企微特别注意：本机实测有 5 个账号目录，**每个账号密钥独立**。若脚本选错账号，密钥会校验失败；应先确认当前正在使用的是哪个账号。
 
 ### 4.2 keys.json 格式
@@ -289,7 +293,7 @@ def candidate_data_roots():
 
 
 def discover_account(explicit_root=None, explicit_account=None):
-    """Return (account_id, db_dir). Picks the most recently used account."""
+    """Return (account_id, db_dir). Requires one matching account directory."""
     roots = [explicit_root] if explicit_root else candidate_data_roots()
     candidates, seen = [], set()
     for root in roots:
@@ -322,9 +326,8 @@ def discover_account(explicit_root=None, explicit_account=None):
             + ", ".join(roots or ["<none>"])
             + ". Use --data-root to point at the xwechat_files directory."
         )
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    if len(candidates) > 1 and not explicit_account:
-        out(f"[!] {len(candidates)} accounts found; using most recent: {candidates[0][1]}")
+    if len(candidates) != 1:
+        raise RuntimeError("Multiple matching account directories; confirm the account before continuing.")
     return candidates[0][1], candidates[0][2]
 
 
@@ -352,7 +355,7 @@ def keys_path(account_id: str, account_type: str = "personal") -> str:
 
 
 def find_keys_file() -> str:
-    """Search both personal and wecom trees; return the most recently written keys.json."""
+    """Search both personal and wecom trees; require one matching keys.json."""
     cands = []
     for account_type in ACCOUNT_TYPES:
         root = os.path.join(credentials_base(), account_type)
@@ -364,7 +367,8 @@ def find_keys_file() -> str:
                 cands.append((os.path.getmtime(p), p))
     if not cands:
         raise RuntimeError(f"No keys.json found under {credentials_base()}")
-    cands.sort(key=lambda x: x[0], reverse=True)
+    if len(cands) != 1:
+        raise RuntimeError("Multiple credential files; confirm the account before continuing.")
     return cands[0][1]
 
 
@@ -932,7 +936,7 @@ def main():
 
     e = sub.add_parser("extract", help="discover account, extract + save HMAC-verified keys")
     e.add_argument("--data-root", default=None, help="path to xwechat_files (auto-detected if omitted)")
-    e.add_argument("--account", default=None, help="account dir name (most recent if omitted)")
+    e.add_argument("--account", default=None, help="account directory name")
     e.add_argument("--account-type", default="personal", choices=ACCOUNT_TYPES,
                    help="personal (WeChat) or wecom (WeCom); selects credential subdirectory")
 
@@ -1160,7 +1164,8 @@ def find_keys_file() -> str:
                 cands.append((os.path.getmtime(p), p))
     if not cands:
         raise RuntimeError(f"No wecom keys.json found under {root}")
-    cands.sort(reverse=True)
+    if len(cands) != 1:
+        raise RuntimeError("Multiple credential files; confirm the account before continuing.")
     return cands[0][1]
 
 
@@ -1212,7 +1217,8 @@ def discover_data_root() -> tuple[str, str]:
                     candidates.append((name, dd, os.path.getmtime(os.path.join(dd, "message.db"))))
     if not candidates:
         raise RuntimeError("Cannot find WeCom data dir (message.db/session.db/user.db)")
-    candidates.sort(key=lambda x: x[2], reverse=True)
+    if len(candidates) != 1:
+        raise RuntimeError("Multiple matching account directories; confirm the account before continuing.")
     return candidates[0][0], candidates[0][1]
 
 
@@ -1582,7 +1588,6 @@ python wx_read.py extract
 观察输出：
 
 ```
-[+] 2 accounts found; using most recent: <账号ID>
 [+] account: <账号ID>
 [+] db dir: <...>\xwechat_files\<账号ID>\db_storage
 [+] credentials dir: <...>\wx-agent\credentials\personal\<账号ID>
@@ -1693,12 +1698,14 @@ rmdir /S /Q wecom_cache
 
 ### 7.3 汇报结果
 
-向用户报告：
+插件复查按账号报告「已验证」「部分可用」「未匹配」或「检查失败」。部分可用时列出未通过的数据库；发现可直接连接的已有凭据时，引导用户回到插件确认连接。汇报中不包含密钥值。
+
+独立流程向用户报告：
 
 - `keys.json` 的完整绝对路径；
 - `verify` 与 `decrypt` 的命中比值；
 - `list` 的读取结果；
-- 是否遇到多账号自动选择（若遇到，说明选了哪个，让用户确认是否正确）；
+- 是否因账号或凭据文件存在多个候选而停止，哪些项目仍待用户确认；
 - 本次走的是个微还是企微路线。
 
 ---
@@ -1727,7 +1734,7 @@ rmdir /S /Q wecom_cache
 |---|---|---|
 | `Weixin.exe is not running` | 微信未登录或已退出 | 让用户登录微信并保持运行，重跑 |
 | `No WeChat 4.x account found` | 数据目录不在扫描范围内 | 用 `--data-root` 指定 `xwechat_files` 目录 |
-| 提示多个账号并用错账号 | 自动选了最近修改的账号 | 用 `--account <账号ID>` 显式指定 |
+| 提示多个账号或多个凭据文件 | 独立流程无法唯一确定目标 | 暂停并请用户确认；插件复查只使用会话清单 |
 | `No HMAC-verified key found` | 权限不足 / 微信版本的内存结构不同 | 用管理员终端重试；确认微信 4.x；重启微信后重试 |
 | `Config.Cipher occurrences: 0` | 微信进程内没有该结构（版本不符或未完全启动） | 重启微信、确保所有进程退出后再启动 |
 | `BCrypt... failed` | 脚本被改动导致函数签名错误 | 重新从本文第 5 节复制原始脚本，不要改动 `argtypes` 部分 |
@@ -1741,7 +1748,7 @@ rmdir /S /Q wecom_cache
 | `WXWork.exe is not running` | 企微未登录或已退出 | 让用户登录企微并保持运行，重跑 |
 | `Cannot find WeCom data dir` | 数据目录不在扫描范围内（重定向到非常规位置） | 确认 `文档\WXWork\<账号ID>\Data` 是否存在，必要时手动指定数据目录 |
 | `Failed to extract WeCom key` | 权限不足 / 企微版本的内存结构变化 / 客户端尚未实际读写数据库 | 用管理员终端重试（最多重试 2 次）；确认企微 5.x；让客户端打开一次聊天后重试 |
-| `verify` 出现 `BAD` | 自动选到了非当前使用的账号 | 确认当前登录的账号 ID；企微每个账号密钥独立，需用该账号的数据库校验 |
+| `verify` 出现 `BAD` | 当前凭据与数据库未验证匹配 | 记录未通过项，核对账号归属 |
 | 部分库解不开 | 个别库的全局 key 匹配异常 | 脚本会对已知 key 做交叉验证；仍失败则反馈给脚本维护者 |
 | 企微升级后失败 | 内存结构或 wxSQLite3 参数随版本变化 | 重新 `extract`；若仍失败需更新脚本的扫描特征 |
 
